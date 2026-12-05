@@ -62,5 +62,13 @@
     "eta_weight": 0.35,
     "power_headroom_weight": 0.15,
     "max_cache_entries": 256
+  },
+  "reservation_arbitrator": {
+    "hold_ttl_seconds": 300,
+    "max_holds_per_query": 1,
+    "diversion_alternatives_limit": 2,
+    "default_decision": "HOLD_PREFERRED",
+    "reserve_margin_kw": 15.0,
+    "default_min_charge_kw": 30.0
   }
 }

@@ -20,8 +20,10 @@ from ev_charger_recall.core.grid_state_db import (
 )
 from ev_charger_recall.grid_load_throttler.service import GridLoadThrottlerService
 from ev_charger_recall.pile_fault_barrier.service import PileFaultBarrierService
+from ev_charger_recall.reservation_arbitrator.service import ReservationArbitratorService
 from ev_charger_recall.route_grid_retriever.contracts import (
     DriverRecallQuery,
+    RecallChannelBundle,
     StationCatalogEntry,
 )
 from ev_charger_recall.route_grid_retriever.service import RouteGridRetrieverService
@@ -57,7 +59,9 @@ class EvChargerRecallRuntime:
         self.compat_gate = ConnectorCompatGateService(self.policy)
         self.eta_scorer = ChargingEtaScorerService(self.policy)
         self.ledger = ChargerRecallLedgerService(self.db)
+        self.reservations = ReservationArbitratorService(self.db, self.policy)
         self._catalog: list[StationCatalogEntry] = []
+        self._last_recall_bundle: RecallChannelBundle | None = None
 
     def bootstrap_sample_state(self, force_reload: bool = False) -> dict[str, Any]:
         """Load sample station catalog, fault rules, and grid schedules into SQLite WAL."""
@@ -107,6 +111,7 @@ class EvChargerRecallRuntime:
             catalog=catalog,
             score_overrides=score_overrides,
         )
+        self._last_recall_bundle = recall_bundle
 
         # M2: Welford Z-score / quantile calibration + RRF + clipped IPS debiasing
         fusion_report = self.merger.merge(recall_bundle, enable_ips=enable_ips)
@@ -185,6 +190,71 @@ class EvChargerRecallRuntime:
             "eta_cache_stats": eta_batch.cache_stats.to_dict(),
             "ledger": ledger_record.to_dict(),
         }
+
+    def execute_reservation(
+        self,
+        raw_query: dict[str, Any],
+        *,
+        mode: str | None = None,
+        idempotency_key: str | None = None,
+        expected_fault_epoch: int | None = None,
+        expected_throttle_epoch: int | None = None,
+        expected_fault_digest: str | None = None,
+        expected_throttle_digest: str | None = None,
+        score_overrides: dict[str, dict[str, float]] | None = None,
+        enable_ips: bool = True,
+    ) -> dict[str, Any]:
+        """Run the recall pipeline then arbitrate one idempotent hold plus diversion alternatives."""
+        pipeline = self.execute_recall_pipeline(
+            raw_query=raw_query,
+            score_overrides=score_overrides,
+            enable_ips=enable_ips,
+        )
+        query = DriverRecallQuery.from_dict(raw_query)
+        recall_bundle = self._last_recall_bundle
+        ranked_ids = tuple(rec["station_id"] for rec in pipeline["playable_chargers"])
+        playable_ids = tuple(ranked_ids)
+        receipt = self.reservations.reserve(
+            query_id=query.query_id,
+            driver_id=query.driver_id,
+            query_ts=query.query_ts,
+            required_charge_kw=query.required_charge_kw,
+            ranked_station_ids=ranked_ids,
+            playable_station_ids=playable_ids,
+            station_index=recall_bundle.station_index,
+            idempotency_key=idempotency_key,
+            mode=mode,
+            now_ts=query.query_ts,
+            expected_fault_epoch=expected_fault_epoch,
+            expected_throttle_epoch=expected_throttle_epoch,
+            expected_fault_digest=expected_fault_digest,
+            expected_throttle_digest=expected_throttle_digest,
+        )
+        return {
+            "query_id": query.query_id,
+            "driver_id": query.driver_id,
+            "reservation": receipt,
+            "playable_chargers": pipeline["playable_chargers"],
+            "ledger": pipeline["ledger"],
+        }
+
+    def finalize_reservation(self, hold_id: str, action: str, now_ts: int | None = None) -> dict[str, Any]:
+        """Confirm/release/cancel a hold, immediately returning its stall and kW quota to the pool."""
+        result = self.reservations.finalize_hold(hold_id=hold_id, action=action, now_ts=now_ts)
+        return result.to_dict()
+
+    def reservation_capacity(self, raw_query: dict[str, Any], now_ts: int | None = None) -> dict[str, Any]:
+        """Observe live hold-adjusted station/feeder capacity without consuming any quota."""
+        catalog = self.get_catalog()
+        query = DriverRecallQuery.from_dict(raw_query)
+        recall_bundle = self.retriever.recall(query=query, catalog=catalog)
+        ranked_ids = recall_bundle.unique_station_ids
+        return self.reservations.get_capacity_snapshot(
+            station_index=recall_bundle.station_index,
+            ranked_station_ids=ranked_ids,
+            query_ts=query.query_ts,
+            now_ts=now_ts if now_ts is not None else query.query_ts,
+        )
 
     def run_demo_suite(self) -> dict[str, Any]:
         """Run all normal driver queries from sample_data and summarize results."""
@@ -272,6 +342,21 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_p = sub.add_parser("ledger", help="Inspect or atomically export recall conservation ledgers")
     ledger_p.add_argument("--limit", type=int, default=20, help="Number of recent ledger records")
     ledger_p.add_argument("--export", default=None, help="Atomically export ledgers to JSON file")
+
+    reserve_p = sub.add_parser("reserve", help="Arbitrate an idempotent stall/kw hold with diversion alternatives")
+    reserve_p.add_argument("--query-json", default=None, help="Inline JSON string for driver query")
+    reserve_p.add_argument("--query-file", default=None, help="Path to JSON file containing a driver query")
+    reserve_p.add_argument("--mode", default=None, choices=["HOLD_PREFERRED", "BROADCAST_ONLY"], help="Reservation mode")
+    reserve_p.add_argument("--idempotency-key", default=None, help="Idempotency key (defaults to query_id)")
+    reserve_p.add_argument("--expected-fault-epoch", type=int, default=None)
+    reserve_p.add_argument("--expected-throttle-epoch", type=int, default=None)
+
+    hold_p = sub.add_parser("hold", help="Confirm, release, or inspect reservation holds")
+    hold_p.add_argument("--hold-id", default=None, help="Target hold_id for confirm/release/cancel")
+    hold_p.add_argument("--action", default=None, choices=["confirm", "release", "cancel"])
+    hold_p.add_argument("--list", action="store_true", help="List currently active HELD reservations")
+    hold_p.add_argument("--receipts", action="store_true", help="List recent reservation receipts")
+    hold_p.add_argument("--limit", type=int, default=20)
     return parser
 
 
@@ -354,6 +439,35 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any]:
             receipt = runtime.ledger.export_atomic_json(args.export, limit=args.limit)
             out["export_receipt"] = receipt.to_dict()
         return out
+
+    if args.command == "reserve":
+        runtime.bootstrap_sample_state(force_reload=False)
+        if args.query_json:
+            raw_query = json.loads(args.query_json)
+        elif args.query_file:
+            raw_query = load_json_file(args.query_file)
+        else:
+            raw_query = load_json_file(runtime.sample_dir / "driver_queries.json")["queries"][0]
+        return runtime.execute_reservation(
+            raw_query,
+            mode=args.mode,
+            idempotency_key=args.idempotency_key,
+            expected_fault_epoch=args.expected_fault_epoch,
+            expected_throttle_epoch=args.expected_throttle_epoch,
+        )
+
+    if args.command == "hold":
+        runtime.bootstrap_sample_state(force_reload=False)
+        if args.hold_id and args.action:
+            return runtime.finalize_reservation(args.hold_id, args.action)
+        if args.receipts:
+            receipts = runtime.reservations.list_receipts(limit=args.limit)
+            return {
+                "record_count": len(receipts),
+                "receipts": receipts,
+            }
+        holds = runtime.reservations.list_active_holds()
+        return {"active_hold_count": len(holds), "holds": holds}
 
     raise ValueError(f"Unsupported command: {args.command}")
 

@@ -178,6 +178,87 @@ class TestE2EEvChargerRecall(unittest.TestCase):
         st_400, _ = dispatch("POST", "/api/faults", {"bad": "payload"}, runtime=self.runtime)
         self.assertEqual(st_400, 400)
 
+    def test_http_reservation_hold_idempotent_replay_finalize_and_409_conflict(self) -> None:
+        sample_q = {
+            "query_id": "Q-HTTP-RES-1",
+            "driver_id": "DRV-HTTP-RES",
+            "query_ts": 1764844200,
+            "origin_lat": 30.2120,
+            "origin_lon": 120.2050,
+            "dest_lat": 30.2420,
+            "dest_lon": 120.2680,
+            "corridor_radius_km": 10.5,
+            "preferred_min_kw": 120.0,
+            "required_charge_kw": 90.0,
+            "battery_soc_pct": 19.0,
+            "target_soc_pct": 80.0,
+            "battery_capacity_kwh": 75.0,
+            "vehicle_voltage_v": 800,
+            "connector_protocol": "GB_T_2015_DC",
+        }
+        st1, body1 = dispatch("POST", "/api/reservations", {"query": sample_q}, runtime=self.runtime)
+        self.assertEqual(st1, 200)
+        receipt = body1["reservation"]
+        self.assertEqual(receipt["decision"], "HOLD_PREFERRED")
+        self.assertTrue(receipt["hold_id"])
+        self.assertEqual(receipt["primary_hold"]["held_stalls"], 1)
+
+        # Idempotent replay over HTTP returns the same hold without double allocation.
+        st2, body2 = dispatch("POST", "/api/reservations", {"query": sample_q}, runtime=self.runtime)
+        self.assertEqual(st2, 200)
+        self.assertTrue(body2["reservation"]["idempotent_replay"])
+        self.assertEqual(body2["reservation"]["hold_id"], receipt["hold_id"])
+
+        st_holds, holds_body = dispatch(
+            "GET", f"/api/reservations/holds?now_ts={sample_q['query_ts']}", None, runtime=self.runtime
+        )
+        self.assertEqual(st_holds, 200)
+        self.assertEqual(holds_body["active_hold_count"], 1)
+
+        st_cap, cap_body = dispatch(
+            "POST", "/api/reservations/capacity", {"query": sample_q}, runtime=self.runtime
+        )
+        self.assertEqual(st_cap, 200)
+        self.assertIn("station_capacities", cap_body)
+
+        # Stale epoch expectation must surface as 409 and perform no write.
+        stale = dict(sample_q)
+        stale["query_id"] = "Q-HTTP-RES-CONFLICT"
+        st_conf, conf_body = dispatch(
+            "POST",
+            "/api/reservations",
+            {"query": stale, "expected_throttle_epoch": receipt["throttle_epoch"] - 1},
+            runtime=self.runtime,
+        )
+        self.assertEqual(st_conf, 409)
+        self.assertEqual(conf_body["error"], "reservation_epoch_conflict")
+
+        st_fin, fin_body = dispatch(
+            "POST",
+            "/api/reservations/finalize",
+            {"hold_id": receipt["hold_id"], "action": "release", "now_ts": sample_q["query_ts"] + 10},
+            runtime=self.runtime,
+        )
+        self.assertEqual(st_fin, 200)
+        self.assertEqual(fin_body["current_state"], "RELEASED")
+        self.assertEqual(fin_body["freed_stalls"], 1)
+
+        st_bad, bad_body = dispatch(
+            "POST", "/api/reservations/finalize", {"hold_id": "x"}, runtime=self.runtime
+        )
+        self.assertEqual(st_bad, 400)
+
+    def test_http_routes_manifest_includes_reservation_endpoints(self) -> None:
+        _, body = dispatch("GET", "/routes", None, runtime=self.runtime)
+        paths = {item["path"] for item in body["routes"]}
+        for path in (
+            "/api/reservations",
+            "/api/reservations/finalize",
+            "/api/reservations/holds",
+            "/api/reservations/capacity",
+        ):
+            self.assertIn(path, paths)
+
 
 if __name__ == "__main__":
     unittest.main()

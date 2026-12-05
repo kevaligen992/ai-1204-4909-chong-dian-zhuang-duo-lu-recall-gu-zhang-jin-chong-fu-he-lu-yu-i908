@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -132,10 +133,49 @@ class GridStateDatabase:
                     created_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_recall_ledgers_created ON recall_ledgers(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS reservation_holds (
+                    hold_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    query_id TEXT NOT NULL,
+                    driver_id TEXT NOT NULL,
+                    station_id TEXT NOT NULL,
+                    feeder_id TEXT NOT NULL,
+                    held_stalls INTEGER NOT NULL,
+                    held_kw REAL NOT NULL,
+                    required_charge_kw REAL NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    finalized_at INTEGER,
+                    fault_epoch INTEGER NOT NULL,
+                    throttle_epoch INTEGER NOT NULL,
+                    fault_digest TEXT NOT NULL,
+                    throttle_digest TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reservation_holds_state ON reservation_holds(state, expires_at);
+                CREATE INDEX IF NOT EXISTS idx_reservation_holds_query ON reservation_holds(query_id);
+
+                CREATE TABLE IF NOT EXISTS reservation_receipts (
+                    receipt_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    query_id TEXT NOT NULL,
+                    driver_id TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    fault_epoch INTEGER NOT NULL,
+                    throttle_epoch INTEGER NOT NULL,
+                    fault_digest TEXT NOT NULL,
+                    throttle_digest TEXT NOT NULL,
+                    idempotent_replay INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reservation_receipts_created ON reservation_receipts(created_at DESC);
                 """
             )
             now_ts = int(time.time())
-            for domain_key in ("fault_barrier", "grid_throttler"):
+            for domain_key in ("fault_barrier", "grid_throttler", "reservation_arbitrator"):
                 row = conn.execute(
                     "SELECT domain_key FROM state_epochs WHERE domain_key = ?",
                     (domain_key,),
@@ -347,3 +387,199 @@ class GridStateDatabase:
                 (ledger_id,),
             ).fetchone()
             return json.loads(str(row["payload_json"])) if row else None
+
+    # ------------------------------------------------------------------
+    # M8 reservation_arbitrator: serialized hold/divert quota transactions
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def immediate_transaction(self):
+        """Open a serialized BEGIN IMMEDIATE write transaction (WAL) with lock held until commit."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def get_epoch_conn(self, conn: sqlite3.Connection, domain_key: str) -> tuple[int, str]:
+        """Read (epoch_version, state_digest) inside an open transaction."""
+        row = conn.execute(
+            "SELECT epoch_version, state_digest FROM state_epochs WHERE domain_key = ?",
+            (domain_key,),
+        ).fetchone()
+        if row is None:
+            return 0, compute_stable_digest({"domain": domain_key, "items": []})
+        return int(row["epoch_version"]), str(row["state_digest"])
+
+    def bump_epoch_conn(
+        self,
+        conn: sqlite3.Connection,
+        domain_key: str,
+        snapshot_items: list[dict[str, Any]],
+    ) -> tuple[int, str]:
+        """Advance a domain epoch inside an open transaction."""
+        return self._bump_epoch_locked(conn, domain_key, snapshot_items)
+
+    def purge_expired_holds_conn(self, conn: sqlite3.Connection, now_ts: int) -> int:
+        """Expire HELD reservations whose TTL elapsed; freed stalls/kw immediately return to the pool."""
+        cur = conn.execute(
+            "UPDATE reservation_holds SET state = 'EXPIRED', finalized_at = ? "
+            "WHERE state = 'HELD' AND expires_at <= ?",
+            (now_ts, now_ts),
+        )
+        return int(cur.rowcount)
+
+    def get_receipt_conn(self, conn: sqlite3.Connection, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted reservation receipt by idempotency key inside a transaction."""
+        row = conn.execute(
+            "SELECT payload_json FROM reservation_receipts WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        return json.loads(str(row["payload_json"])) if row else None
+
+    def get_receipt(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted reservation receipt by idempotency key."""
+        with self._lock, self._connect() as conn:
+            return self.get_receipt_conn(conn, idempotency_key)
+
+    def active_holds_conn(self, conn: sqlite3.Connection, now_ts: int) -> list[dict[str, Any]]:
+        """Return all currently HELD (non-expired) reservation rows inside a transaction."""
+        rows = conn.execute(
+            "SELECT * FROM reservation_holds WHERE state = 'HELD' AND expires_at > ? "
+            "ORDER BY created_at ASC, hold_id ASC",
+            (now_ts,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def throttle_rows_conn(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        """Read the newest grid throttle schedule rows inside a transaction (no cache)."""
+        rows = conn.execute(
+            "SELECT * FROM grid_throttles ORDER BY feeder_id ASC, start_ts ASC, schedule_id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_hold_conn(self, conn: sqlite3.Connection, hold: dict[str, Any]) -> None:
+        """Persist a HELD reservation row inside a transaction."""
+        conn.execute(
+            """
+            INSERT INTO reservation_holds (
+                hold_id, idempotency_key, query_id, driver_id, station_id, feeder_id,
+                held_stalls, held_kw, required_charge_kw, state, created_at, expires_at,
+                finalized_at, fault_epoch, throttle_epoch, fault_digest, throttle_digest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(hold["hold_id"]),
+                str(hold["idempotency_key"]),
+                str(hold["query_id"]),
+                str(hold["driver_id"]),
+                str(hold["station_id"]),
+                str(hold["feeder_id"]),
+                int(hold["held_stalls"]),
+                float(hold["held_kw"]),
+                float(hold["required_charge_kw"]),
+                str(hold["state"]),
+                int(hold["created_at"]),
+                int(hold["expires_at"]),
+                hold.get("finalized_at"),
+                int(hold["fault_epoch"]),
+                int(hold["throttle_epoch"]),
+                str(hold["fault_digest"]),
+                str(hold["throttle_digest"]),
+            ),
+        )
+
+    def insert_receipt_conn(self, conn: sqlite3.Connection, receipt: dict[str, Any]) -> None:
+        """Persist a reservation decision receipt inside a transaction."""
+        conn.execute(
+            """
+            INSERT INTO reservation_receipts (
+                receipt_id, idempotency_key, query_id, driver_id, decision, status,
+                created_at, fault_epoch, throttle_epoch, fault_digest, throttle_digest,
+                idempotent_replay, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(receipt["receipt_id"]),
+                str(receipt["idempotency_key"]),
+                str(receipt["query_id"]),
+                str(receipt["driver_id"]),
+                str(receipt["decision"]),
+                str(receipt["status"]),
+                int(receipt["created_at"]),
+                int(receipt["fault_epoch"]),
+                int(receipt["throttle_epoch"]),
+                str(receipt["fault_digest"]),
+                str(receipt["throttle_digest"]),
+                1 if receipt.get("idempotent_replay") else 0,
+                json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+
+    def update_receipt_payload_conn(self, conn: sqlite3.Connection, receipt: dict[str, Any]) -> None:
+        """Overwrite a reservation receipt payload (e.g. increment idempotent replay counter)."""
+        conn.execute(
+            "UPDATE reservation_receipts SET idempotent_replay = ?, payload_json = ? WHERE receipt_id = ?",
+            (
+                1 if receipt.get("idempotent_replay") else 0,
+                json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+                str(receipt["receipt_id"]),
+            ),
+        )
+
+    def finalize_hold_conn(
+        self,
+        conn: sqlite3.Connection,
+        hold_id: str,
+        terminal_state: str,
+        finalized_at: int,
+    ) -> dict[str, Any] | None:
+        """Transition a HELD reservation to CONFIRMED / RELEASED / CANCELLED inside a transaction."""
+        row = conn.execute(
+            "SELECT * FROM reservation_holds WHERE hold_id = ?",
+            (hold_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        hold = dict(row)
+        if hold["state"] != "HELD":
+            return hold
+        conn.execute(
+            "UPDATE reservation_holds SET state = ?, finalized_at = ? WHERE hold_id = ?",
+            (terminal_state, finalized_at, hold_id),
+        )
+        hold["state"] = terminal_state
+        hold["finalized_at"] = finalized_at
+        return hold
+
+    def get_hold(self, hold_id: str) -> dict[str, Any] | None:
+        """Fetch a single reservation hold by hold_id."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reservation_holds WHERE hold_id = ?",
+                (hold_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_active_holds(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        """List all currently HELD reservations (purges expired rows first)."""
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        with self.immediate_transaction() as conn:
+            self.purge_expired_holds_conn(conn, ts)
+            return self.active_holds_conn(conn, ts)
+
+    def list_recent_receipts(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Fetch most recent reservation decision receipts."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM reservation_receipts "
+                "ORDER BY created_at DESC, receipt_id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [json.loads(str(r["payload_json"])) for r in rows]

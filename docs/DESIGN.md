@@ -20,6 +20,7 @@
 | `connector_compat_gate` | 车型接口协议与电压平台匹配及温度校准置信度/熵 OOD 未知老旧接口拒识 | 模块门面 `service.py` | `src/ev_charger_recall/connector_compat_gate/contracts.py` `src/ev_charger_recall/connector_compat_gate/protocol_calib_gate.py` `src/ev_charger_recall/connector_compat_gate/service.py` | `tests/test_connector_compat_gate.py` |
 | `charging_eta_scorer` | 结合故障降额/限荷余量/接口状态重算行驶+排队+充电总耗时与摘要联动缓存失效 | 模块门面 `service.py` | `src/ev_charger_recall/charging_eta_scorer/contracts.py` `src/ev_charger_recall/charging_eta_scorer/queue_eta_ranker.py` `src/ev_charger_recall/charging_eta_scorer/service.py` | `tests/test_charging_eta_scorer.py` |
 | `charger_recall_ledger` | 跨模块寻桩召回与故障/限荷/接口不兼容剔除守恒台账、SQLite WAL 落盘与原子 JSON 导出 | 模块门面 `service.py` | `src/ev_charger_recall/charger_recall_ledger/contracts.py` `src/ev_charger_recall/charger_recall_ledger/conservation_ledger.py` `src/ev_charger_recall/charger_recall_ledger/service.py` | `tests/test_charger_recall_ledger.py` |
+| `reservation_arbitrator` | 余枪紧缺高峰寻桩即预占与分流仲裁：单 TTL 硬预占、零扣减广播分流、馈线功率/枪位双维串行不超额、幂等重试与 epoch 冲突拒绝 | 模块门面 `service.py` | `src/ev_charger_recall/reservation_arbitrator/contracts.py` `src/ev_charger_recall/reservation_arbitrator/hold_arbitrator.py` `src/ev_charger_recall/reservation_arbitrator/service.py` | `tests/test_reservation_arbitrator.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -35,11 +36,15 @@
 | 置信度校准与分布外拒识 | 面对未知老旧充电接口协议或模糊低置信度协议打分，执行协议白名单核验 + 温度缩放概率校准与归一化熵 OOD 拒识，避免误配硬件接口 | M5 `connector_compat_gate` | `src/ev_charger_recall/connector_compat_gate/protocol_calib_gate.py:71` | `tests/test_connector_compat_gate.py::TestConnectorCompatGate::test_unknown_legacy_protocol_is_ood_rejected` |
 | 多路异构分数融合与位置纠偏 | 历史偏好通道存在首页高位曝光偏差，采用带下界截断的逆倾向加权（SNIPS）对历史展示位置做纠偏，防止老旧高位桩长期压制低曝光快充新站 | M2 `station_channel_merger` | `src/ev_charger_recall/station_channel_merger/rank_fusion_engine.py:65` | `tests/test_station_channel_merger.py::TestStationChannelMerger::test_position_bias_ips_lifts_underexposed_lower_rank_station` |
 | 版本与参数变更缓存自动失效 | 馈线限荷判定缓存与下游 ETA 排序缓存均以 SHA-256 摘要绑定 `throttle_epoch` / `fault_digest`，规则变更后立即失效旧缓存防止返回过期可用态 | M4 `grid_load_throttler` | `src/ev_charger_recall/grid_load_throttler/feeder_quota_engine.py:64` | `tests/test_grid_load_throttler.py::TestGridLoadThrottler::test_cache_hit_and_instant_invalidation_on_schedule_mutation` |
+| 并发寻桩枪位与馈线额度不超额 | 多车并发同抢最后一枪时，预占在 SQLite `BEGIN IMMEDIATE` 串行事务内基于最新 schedule 行与有效 HELD 即时核算站级余枪、馈线功率与并发桩位双维配额，且不复用 M4 缓存 | M8 `reservation_arbitrator` | `src/ev_charger_recall/reservation_arbitrator/hold_arbitrator.py:109` | `tests/test_reservation_arbitrator.py::TestReservationArbitrator::test_concurrent_seekers_never_over_allocate_last_stall_or_feeder_quota` |
+| 预占与分流口径裁定 | 默认仅对排序第一可充站生成 1 个 TTL 硬预占（1 枪 + 申请 kW），其余可充站为零扣减 DIVERT 广播；纯广播模式不占额，临时改道车释放或 TTL 到期即时回池，避免紧张桩位被长期占住 | M8 `reservation_arbitrator` | `src/ev_charger_recall/reservation_arbitrator/service.py:62` | `tests/test_reservation_arbitrator.py::TestReservationArbitrator::test_broadcast_only_mode_consumes_no_quota` |
+| 重试幂等与规则切换一致性 | 以 `idempotency_key` 去重，重试回放原回执不重复扣额；回执固化双 epoch+digest，期望版本不符时在写入前拒绝（409），禁止新旧额度或缓存结果混用 | M8 `reservation_arbitrator` | `src/ev_charger_recall/reservation_arbitrator/service.py:96` | `tests/test_reservation_arbitrator.py::TestReservationArbitrator::test_stale_epoch_expectation_conflicts_without_any_quota_mutation` |
 
 ## 4. 核心不变式与一致性约束
 
 - **版本与缓存一致性**：每次策略、词典、特征契约或权限配置发生发布或回滚，均生成确定性配置指纹并同步失效关联子系统缓存。
 - **并发写原子性**：所有状态切换均在 SQLite WAL 事务内执行版本校验与原子落盘，过期提交直接拒绝并保留错误码。
+- **预占额度守恒**：M8 预占在 `BEGIN IMMEDIATE` 串行事务内即时扣减/回池站级枪位与馈线双维额度，硬预占最多一枪、分流零扣减；幂等重试不重复扣额，TTL 与显式释放保证临时改道车不长期占住紧张桩位。
 - **数值与边界稳定性**：概率归一化、方差归约与空集指标计算均经过极端值保护，确保无 `NaN` / `Inf` 或除零异常。
 
 ## 5. 运行边界与非目标范围

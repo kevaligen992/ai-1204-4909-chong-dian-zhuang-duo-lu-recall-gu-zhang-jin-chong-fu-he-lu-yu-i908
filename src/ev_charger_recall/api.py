@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ev_charger_recall.cli import EvChargerRecallRuntime
 from ev_charger_recall.core.grid_state_db import load_json_file
+from ev_charger_recall.reservation_arbitrator.contracts import ReservationEpochConflict
 
 ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness, SQLite WAL status, and active state epochs"},
@@ -24,6 +25,10 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/throttles", "summary": "Upsert grid load schedules and invalidate caches"},
     {"method": "GET", "path": "/api/ledger/latest", "summary": "Query recent candidate conservation ledgers"},
     {"method": "POST", "path": "/api/ledger/export", "summary": "Atomically export conservation ledgers to JSON"},
+    {"method": "POST", "path": "/api/reservations", "summary": "Arbitrate an idempotent hold plus broadcast-only diversion alternatives"},
+    {"method": "POST", "path": "/api/reservations/finalize", "summary": "Confirm, release, or cancel a hold and return quota to the pool"},
+    {"method": "GET", "path": "/api/reservations/holds", "summary": "List active holds and recent reservation receipts"},
+    {"method": "POST", "path": "/api/reservations/capacity", "summary": "Observe live hold-adjusted station/feeder capacity without quota mutation"},
 )
 
 _DEFAULT_RUNTIME: EvChargerRecallRuntime | None = None
@@ -160,7 +165,61 @@ def dispatch(
             receipt = rt.ledger.export_atomic_json(target, limit=limit)
             return 200, receipt.to_dict()
 
+        if verb == "POST" and clean_path == "/api/reservations":
+            raw_query = body.get("query") if isinstance(body.get("query"), dict) else body
+            if not raw_query or "query_id" not in raw_query:
+                sample_queries = load_json_file(rt.sample_dir / "driver_queries.json").get("queries", [])
+                if not sample_queries:
+                    return 400, {"error": "missing_query_payload"}
+                raw_query = dict(sample_queries[0])
+            return 200, rt.execute_reservation(
+                raw_query,
+                mode=body.get("mode"),
+                idempotency_key=body.get("idempotency_key"),
+                expected_fault_epoch=body.get("expected_fault_epoch"),
+                expected_throttle_epoch=body.get("expected_throttle_epoch"),
+                expected_fault_digest=body.get("expected_fault_digest"),
+                expected_throttle_digest=body.get("expected_throttle_digest"),
+            )
+
+        if verb == "POST" and clean_path == "/api/reservations/finalize":
+            hold_id = body.get("hold_id")
+            action = body.get("action")
+            if not hold_id or action not in ("confirm", "release", "cancel"):
+                return 400, {"error": "expected_hold_id_and_action_confirm_release_cancel"}
+            return 200, rt.finalize_reservation(
+                hold_id=str(hold_id),
+                action=str(action),
+                now_ts=body.get("now_ts"),
+            )
+
+        if verb == "GET" and clean_path == "/api/reservations/holds":
+            limit = int(qs.get("limit", ["20"])[0])
+            now_raw = qs.get("now_ts", [None])[0]
+            now_ts = int(now_raw) if now_raw is not None else None
+            holds = rt.reservations.list_active_holds(now_ts=now_ts)
+            receipts = rt.reservations.list_receipts(limit=limit)
+            return 200, {
+                "active_hold_count": len(holds),
+                "holds": holds,
+                "receipt_count": len(receipts),
+                "receipts": receipts,
+            }
+
+        if verb == "POST" and clean_path == "/api/reservations/capacity":
+            raw_query = body.get("query") if isinstance(body.get("query"), dict) else body
+            if not raw_query or "query_id" not in raw_query:
+                return 400, {"error": "missing_query_payload"}
+            return 200, rt.reservation_capacity(raw_query, now_ts=body.get("now_ts"))
+
         return 404, {"error": "route_not_found", "method": verb, "path": clean_path}
+    except ReservationEpochConflict as exc:
+        return 409, {
+            "error": "reservation_epoch_conflict",
+            "field": exc.field_name,
+            "expected": exc.expected,
+            "actual": exc.actual,
+        }
     except (ValueError, KeyError, TypeError) as exc:
         return 400, {"error": type(exc).__name__, "message": str(exc)}
 

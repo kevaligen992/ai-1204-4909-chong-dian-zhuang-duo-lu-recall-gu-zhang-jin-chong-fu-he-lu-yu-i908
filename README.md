@@ -14,6 +14,7 @@
 - `src/ev_charger_recall/connector_compat_gate/`（M5）：接口协议/电压匹配与温度校准 OOD 拒识（``）
 - `src/ev_charger_recall/charging_eta_scorer/`（M6）：行驶/排队/降额充电总 ETA 重算与上游摘要联动缓存失效
 - `src/ev_charger_recall/charger_recall_ledger/`（M7）：跨模块召回与剔除集合守恒台账与原子 JSON 导出
+- `src/ev_charger_recall/reservation_arbitrator/`（M8）：余枪紧缺高峰的预占/分流仲裁——单 TTL 硬预占、零扣减广播分流、馈线功率与枪位双维串行不超额、幂等重试与 epoch 冲突拒绝
 - `src/ev_charger_recall/cli.py` / `api.py`：命令行工具与 `ThreadingHTTPServer` HTTP API
 - `configs/charger_recall_policy.json`：召回、融合、优先级、限荷与校准策略配置
 - `sample_data/`：站点目录、正常寻桩请求、故障规则、电网限荷计划及退化场景数据
@@ -40,6 +41,18 @@ PYTHONPATH=src python3 -m ev_charger_recall.cli fault --station ST-HZ-003 --merg
 
 # 导出守恒台账 JSON
 PYTHONPATH=src python3 -m ev_charger_recall.cli ledger --limit 10 --export /tmp/ev_ledger.json
+
+# 寻桩即预占：返回单个 TTL 硬预占 + 只广播分流备选回执（同 query_id 重试幂等，不重复占枪）
+PYTHONPATH=src python3 -m ev_charger_recall.cli reserve
+
+# 纯广播分流模式（不占任何枪位/kW），并显式指定幂等键与期望限荷 epoch
+PYTHONPATH=src python3 -m ev_charger_recall.cli reserve --mode BROADCAST_ONLY \
+  --idempotency-key BIZ-20261204-0001 --expected-throttle-epoch 2
+
+# 查看有效预占 / 最近回执；释放预占立即归还枪位与负荷额度
+PYTHONPATH=src python3 -m ev_charger_recall.cli hold --list
+PYTHONPATH=src python3 -m ev_charger_recall.cli hold --receipts
+PYTHONPATH=src python3 -m ev_charger_recall.cli hold --hold-id HOLD-xxxx --action release
 ```
 
 ### 3. 启动 HTTP API 服务
@@ -55,4 +68,15 @@ docker compose up --build -d
 curl -s http://127.0.0.1:18209/healthz
 curl -s http://127.0.0.1:18209/routes
 curl -s -X POST http://127.0.0.1:18209/api/recall -H "Content-Type: application/json" -d '{}'
+
+# 预占仲裁（默认 HOLD_PREFERRED，幂等键缺省取 query_id；epoch 不匹配返回 409）
+curl -s -X POST http://127.0.0.1:18209/api/reservations -H "Content-Type: application/json" -d '{}'
+# 纯广播分流（零扣减）
+curl -s -X POST http://127.0.0.1:18209/api/reservations -H "Content-Type: application/json" \
+  -d '{"mode":"BROADCAST_ONLY"}'
+# 只读查看扣减有效预占后的实时容量
+curl -s -X POST http://127.0.0.1:18209/api/reservations/capacity -H "Content-Type: application/json" -d '{}'
+# 释放预占，枪位与 kW 即时回池
+curl -s -X POST http://127.0.0.1:18209/api/reservations/finalize -H "Content-Type: application/json" \
+  -d '{"hold_id":"HOLD-xxxx","action":"release"}'
 ```
